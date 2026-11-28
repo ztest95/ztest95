@@ -1,54 +1,45 @@
 #!/usr/bin/env python3
 """
+
 make_tide.py  ·  builds banner-tide.svg, a variant of the banner that comes in as a tide.
 
-The page starts blank. A field of dots is staked into the canvas by a front that sweeps it on the
-diagonal, its progress modulated by two blue-noise fields so the dots arrive grain first and the
-lead edge is ragged rather than a line, and the page inks over behind it. Each dot is a speck that
-travels its cell and grows: a square cannot start smaller than itself, so its first frames are
-just a dot, and the swell is the growing. Dots arrive in blotches and the blots fill out, like a
-tide finding its way up a beach.
+An empty canvas with a strip of ink along its foot. The strip runs out, the page rises, and a tide
+of grey dots breaks out of the top-left corner: a steep diagonal front, ragging with the dots' own
+arrival times, that grows its dots as it goes. Then the water comes back in from the left and eats.
 
-At the waterline the name is typed into the page, letter by letter. Then the water takes it back.
-A second flood climbs the canvas row by row and every dot the water reaches turns white, exactly
-where it is, so the page comes up through the grain of its own field. The name is the same frames
-as a block: it reads through that flood as a hard edge, and where the water has climbed a letter
-the letter gives way to it from its ground up, a squeeze at a time, until only its top line is left
-and the water draws over that too.
-
-The lattice is the banner's own: every glyph pixel and every gap is one `CELL`. A tile is a `CELL`
-square that grows by `SIDE` a frame, which is the only growth a pixel grid allows without CSS
-transforms (GitHub's emoji filter strips them) or a restated box.
-
-Every edge that touches another part of the piece stays on a whole pixel: an edge between two
-device pixels is drawn soft, so a whole-pixel margin is what keeps the dots apart on the page they
-close, and a dot's middle frames are its slow ones.
+A dot is never painted and never grows into white: it is already in its cell as a bare `DOT`, is
+seen to be there when the water is a burst away, and the burst takes it from the side it comes,
+showing more of it, until it and the dot are a whole cell of page. The water is shallow enough to
+cut across the name as it is typed, so the name gives way half written; nothing is laid over a dot.
 
 Everything is SMIL and inline attributes: GitHub serves this through an <img>, so no JS, no CSS
-keyframes, no external font.
+keyframes, no external font. The lattice is the banner's own, and the frame is a hundredth of a
+second (`HUND`).
 
-Three things about Chromium are load-bearing, all found the hard way (see NOTES.md):
-  · A window clip is a zero-height frame when it is made, and Chromium never paints a rect held by
-    one. Every window takes in a cell above its row and reaches past the bottom, and every dot
-    writes its own corner of the window back to itself.
-  · The document keeps its first frame: whatever is under the timed body at load is the page, the
-    timed body starts from it, and the finished sheet is one row of its own.
-  · `clipPath`s made in the body, after the field, can leave the field unrendered. Every one lives
-    in `defs` (the windows up front, the patches with the last frame). A clip with an animation
-    *inside* it is unreliable, so a patch is a plain static rect and it is the page that is
-    uncovered a row at a time, from the last row of the canvas up.
+Six things about Chromium are load-bearing here, every one of them found the hard way:
+  · An element may carry ONE `set` on a property. Put a second on the same property and the element
+    keeps its first frame for good, so a dot meant to fade stays hidden; hand a dot its one `set`
+    and let something else cover it.
+  · Never point a clip at a speck from rest. Every speck writes its own corner into the clip holding
+    it, at the tick it appears, or the clip cuts it to nothing.
+  · Same tick, same property, across two clips (a speck that straddles a row) and only one applies.
+  · `clipPath` in `defs` only, and a window clip that is a frame of no height never paints anything
+    under it: each window takes in a cell above its row and reaches past the bottom.
+  · Two timed changes to the same property need room between them. A hundredth of a second is only
+    sampled in its last frame; a fade needs about a tenth.
+  · `clip-path="url(#id)"` fails on this engine; `clip-path="#id"` works.
+  · The page is a stack of full-height row bands, lifted off the bottom edge a band at a time,
+    never one sheet laid over the field: under a sheet the field stops being painted at all.
 """
 import math
 
 CELL = 10
-SIDE = CELL * 0.3            # how much a dot may grow within one frame
 W, H = 1500, 400
 COLS, ROWS = W // CELL, H // CELL
 
 BG = "#f1f1f1"
 INK = "#111111"
 GHOST = "#c4c4c4"            # a dot on its way in
-WATER = "#ffffff"            # what the flood comes in
 DOT = 4.4                    # a dot at rest, px
 
 LETTER_W, LETTER_H = 3, 4
@@ -71,16 +62,14 @@ INKED = {(X0 + (i * ADVANCE + c) * CELL, Y0 + r * CELL)
          for i, ch in enumerate(WORD) for r, line in enumerate(GLYPHS[ch]) for c, on in (len(line) and enumerate(line) or ()) if on == "#"}
 BOTTOM = Y0 + MARK_H * CELL
 
-# ticks, in hundredths of a second
-SWEEP, WATERMARK, TAKE, END = 105, 1150, 12.0, 150.0
-# the water takes the canvas whole in a second and a half: 380 ticks per column, 100 columns
 HUND = 100                   # ticks in the thousandths, so `set` actually fires
-# an element may carry one `set` on a property: a second one on the same property and the element
-# keeps its first frame for its whole life (a dot meant to fade out stays hidden). So a dot's one
-# `set` hands it to whatever it grows into, and nothing ever takes it back
 START = 0.10                 # when the page arrives: inside the first frames, an empty canvas
-BAR = 3                      # the ink bar under the name
-ROW, STEP = 43, 46           # the fronts the paper inks over on
+
+# ticks
+SWEEP = 45                   # how far the tide's noise field swings a cell either way
+WATERMARK = 1280             # the name is typed from here on, over about 4.5s
+TAKE = 12.0                  # the water's fall, per row down the canvas: the front a shallow diagonal
+ROW, STEP = 43, 46           # rows the tide is slowed on, so the blotches have room
 
 
 def hashf(x, y, k=0):
@@ -101,43 +90,31 @@ GROWTH = [0.1, 0.19, 0.27, 0.34, 0.4, 0.46, 0.52, 0.57, 0.62, 0.66, 0.7, 0.74, 0
 
 
 def tiles():
-    """(x, y, tick) of every cell of the canvas: a rough front sweep with the fields' grain mixed
-    in, cross-cut by the `ROW` fronts so the paper inks over behind the dots."""
+    """(x, y, tick) of every cell of the canvas: a diagonal front with noise on it, so it rags, taken
+    out of the two sine fields so it rags in blotches as well as grain, and held back a mile at the
+    `ROW` lines so the blotches have the room to read."""
     out = []
     for row in range(ROWS + 1):
         for col in range(COLS + 1):
             x, y = col * CELL, row * CELL
-            u = (x / W + y / H) / 2
             v = 0.5
             for _ in range(60):
                 v -= (v - 0.5 - (1.7 - field(x, y)) * 0.2) / 2
-            t = row * 6 + col * 2.2 + SWEEP * (v + 0.3 * hashf(x, y)) + 4 * hashf(x, y, 2)
+            t = row * 6 + col * 2.2 + SWEEP * v + 6 * hashf(x, y)
             t = max(t, 120 + (row - ROW) * STEP)
             out.append((x, y, t))
     return out
 
 
-def rank():
-    """A cell row's depth in the flood. Every row of the canvas climbs in turn, except that a row
-    of the mark waits to be the mark's own a row: the row above it keeps giving way and its ground
-    is taken just before."""
-    depth = {row: ROWS - row for row in range(ROWS + 1)}
-    for row in range(ROWS + 1):
-        h = (BOTTOM - (row * CELL + CELL)) // CELL
-        if 0 <= h < MARK_H:
-            depth[row] = ROWS - MARK_H + (MARK_H - 1 - h)
-    return depth
-
-
 def to_take():
-    """(x, y, tick) of every cell the flood climbs, in its own order. The rows go up, a stride so
-    the whole flood takes a breath, and within a row from the right."""
-    rows = rank()
+    """(x, y, tick) of every cell the water eats, in its own order. The flood falls out of the top of
+    the canvas and is shallow, so it runs across the whole width while it comes down: each column is
+    about a tenth of a second behind the one before it, and the top rows are eaten first."""
     out = []
     for row in range(ROWS, Y0 // CELL - 9, -1):
         for col in range(COLS + 1):
             x, y = col * CELL, row * CELL
-            out.append((x, y, row * TAKE + 3.5 * col + 3 * hashf(x, y, 4)))
+            out.append((x, y, row * TAKE + 10.5 * col + 2 * hashf(x, y, 4)))
     return sorted(out, key=lambda c: c[2])
 
 
@@ -180,16 +157,14 @@ def page(row, at):
 
 
 def draw(b, inside=GHOST, row=None, ta=None, spec=None):
-    """One dot, `(x, y, st, A)` from the tick `ta`: it shows in the corner `x, y` as a `st` speck,
-    grows to `CELL` over fifteen frames on the `GROWTH` pace, and eases to the box `A`, its centre
-    kept in its cell so the corner never swings it. A grown dot is given its frames as `spec`, on
-    the ticks that follow. Held to the end of its trail, every dot is a stub: what of it the water
-    has reached is cut away, and the rest is still the dot. `inside` is its colour.
+    """One grey dot, `(x, y, st, A)` from the tick `ta`: it shows in the corner `x, y` as a `st`
+    speck, grows to `CELL` over fifteen frames on the `GROWTH` pace, and eases to the box `A`, its
+    centre kept in its cell so the corner never swings it. A grown dot is given its frames as
+    `spec`, on the ticks that follow. It carries one `set` per property and outlasts its entry: what
+    of it the water meets is cut away by the `land` specks and the page, so it is never taken back.
 
-    `row` is the row of the window clip the dot is born under. It is that row until the dot has
-    grown, and then the one below: Chromium will not paint a rect held by a clip of no height, so
-    a dot too near the bottom can only be born once its row's window has a corner at all, and a
-    dot that grew down into the row below is out of its own window again."""
+    `row` is the row of its window clip. It is born under that row's window, whose corner still has
+    to be written, and a dot grown into the row below is caught by that row's window in turn."""
     x, y, st, (ax, ay), ta = b
     if spec is None:
         spec = [(x + DOT / 2, y + DOT / 2, DOT)]
@@ -274,21 +249,17 @@ def main():
     out_wm = []                # the name
     wave = []                  # the water: the page uncovered, and the ink of the name
 
-    # the page comes up behind the field, from the bottom of the canvas up, a row a frame and the
-    # lowest row first: each row's band lifts onto its own row and the band above lifts onto the
-    # row below it. Where the page has come it is behind the dots already on the canvas, so a dot
-    # is hidden by page only once the dot is there to hide.
+    # the page rises from the bottom of the canvas, a band a frame, the lowest row first. Nothing
+    # is under a band yet but the page still to come, so no band can hide a dot: the field is all
+    # drawn after every band. The last one is the canvas itself, whole, and the page from then on.
     rows = sorted({y for _, y in take})
-    # the higher the row, the sooner its band lands, and every band comes down *under* the ones
-    # already on the canvas: a band is only ever as tall as the canvas, so the ones standing on
-    # the bottom edge would be off the bottom of a shorter canvas and the sheet would go grey. The
-    # top band of the canvas is the page itself, whole, and it lands first.
     for n, row in enumerate(rows + [None]):
         at = START + 0.024 * n
         out.append(page(row if row is not None else 0, at))
 
-    # the field: a dot each, sliding in and growing. A dot with room behind it leaves a dashed
-    # wake; where the water is still behind it, it is only a dot.
+    # the field: a dot each, sliding in and growing. A dot with the canvas behind it for a beat
+    # slides in off its own cell and is seen to travel; where the tide is on its heels, it is only
+    # a dot.
     left = [None, *[order[k + 1][2] for k in range(len(order) - 1)]]
     left.append(None)
     for k, (x, y, e) in enumerate(order):
@@ -297,11 +268,8 @@ def main():
         if nxt is not None and e + 1 + 4 + 4 < min(nxt, (nxt2 if nxt2 is not None else e + 999)):
             field.append(draw((x + 20, y + 60, DOT, (jx, jy), e + 1), GHOST, y // CELL))
 
-    # the flood: the dots give way as the water climbs, a dot at a time, from the side the water
-    # comes. A dot is reduced to its bare `DOT` on the spot while the water is still a burst away
-    # and for the whole of the climb, so the page hears the tide before it sees it. There are no
-    # white copies anywhere: anything of mine that covered the paper greyed the paper out.
-    t_end = max(take.values())
+    # the water: the dot's corners, growing from the side it comes, so the page eats the dot. The
+    # corners are in from the tick, so a dot half in its cell is only ever eaten halfway.
     for (x, y), t in sorted(take.items(), key=lambda c: c[1]):
         for k, (dx, dy) in enumerate(((0, 0), (0, DOT), (DOT, 0), (DOT, DOT))):
             px, py = x + dx, y + dy
@@ -320,7 +288,7 @@ def main():
                       f'<set attributeName="height" to="{CELL}" begin="{(b + 4) / HUND:.2f}s"/>'
                       f'</rect>\n')
         # the name is eaten left to right, a cell every third of a second behind the one before
-        w = b + 20 + 1.5 * (y - Y0)
+        w = b + 26 + 1.5 * (y - Y0)
         for k, (dx, dy) in enumerate(((0, 0), (0, DOT), (DOT, 0), (DOT, DOT))):
             wave.append(land(x + dx, y + dy, INK, x, y, w))
 
